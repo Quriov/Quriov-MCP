@@ -221,6 +221,7 @@ const COLUMN_ALIASES = Object.freeze({
   sku: ["sku", "货号", "商品", "商品编号"],
   refs: ["refs", "ref", "参考图", "images"],
   templates: ["templates", "template", "模板", "图位"],
+  template_name: ["template_name", "模板名"],
   prompt: ["prompt", "提示词", "说明", "补充说明"],
   model: ["model", "模型"],
   aspect_ratio: ["aspect_ratio", "aspect", "比例", "画幅"],
@@ -283,6 +284,10 @@ function buildJobs(products, defaults, errors, statFn) {
     const aspectRatio = product.aspectRatio || defaults.aspectRatio || null;
     const n = product.n ?? defaults.n ?? 1;
     const templates = product.templates.length ? product.templates : (defaults.templates ?? []);
+    const templateName = product.templateName?.trim();
+    if (templateName && ([...templateName].length > 128 || templateName.includes("\0"))) {
+      errors.push(`${where}：template_name 最多 128 字，不能包含空字符。`);
+    }
     if (!sku) errors.push(`${where}：缺货号（sku）。`);
     if (!model) errors.push(`${where}：没指定模型。在表里加 model 列，或命令加 -m（quriov models 看能用的）。`);
     if (!prompt.trim()) {
@@ -307,6 +312,7 @@ function buildJobs(products, defaults, errors, statFn) {
         model,
         prompt,
         templateId,
+        ...(templateName ? { templateName } : {}),
         aspectRatio,
         n,
         refs: product.refs,
@@ -358,7 +364,7 @@ export function loadSpec(specPath, defaults = {}, { readFile = readFileSync, sta
     if (index.sku === undefined) {
       throw new CliError(
         "spec_header",
-        `任务表第一行要是表头，至少有 sku 列。能用的列：sku,refs,templates,prompt,model,aspect_ratio,n（也认中文：货号,参考图,模板,提示词,模型,比例,张数）。`,
+        `任务表第一行要是表头，至少有 sku 列。能用的列：sku,refs,templates,template_name,prompt,model,aspect_ratio,n（也认中文：货号,参考图,模板,模板名,提示词,模型,比例,张数）。`,
         { exitCode: 2 },
       );
     }
@@ -371,6 +377,7 @@ export function loadSpec(specPath, defaults = {}, { readFile = readFileSync, sta
         sku: cell("sku"),
         refs: splitList(cell("refs")).map((r) => (isAbsolute(r) ? r : resolve(base, r))),
         templates: splitList(cell("templates")),
+        templateName: cell("template_name"),
         prompt: cell("prompt"),
         model: cell("model"),
         aspectRatio: cell("aspect_ratio"),
@@ -716,6 +723,7 @@ export async function runBatch(state, client, {
     const aspect = job.aspectRatio || (job.templateId ? templateAspect[job.templateId] : null);
     if (aspect) options.aspect_ratio = aspect;
     if (job.templateId) options.template_id = job.templateId;
+    if (job.templateName) options.template_name = job.templateName;
     if (job.n !== 1) options.batch_size = job.n;
     return { model: job.model, prompt: job.prompt,
       idempotency_key: `qcli-${state.batchId}-${job.index}-a${job.attempt}`,
@@ -1006,6 +1014,7 @@ const FLAG_SPEC = Object.freeze({
   "--n": "n",
   "-t": "template",
   "--template": "template",
+  "--template-name": "templateName",
   "--templates": "templates",
   "--aspect": "aspect",
   "--aspect-ratio": "aspect",
@@ -1157,7 +1166,7 @@ export const HELP = `Quriov 官方命令行 ${VERSION} —— 和 Quriov MCP 同
   quriov upload <图...>          上传本地参考图，打印 24 小时有效的链接（给 MCP 的 input_media 用）
 
 单张 / 小批
-  quriov gen -m <模型> -p "<提示词>" [--ref a.jpg --ref b.jpg] [-t <模板>] [-n 1-4]
+  quriov gen -m <模型> -p "<提示词>" [--ref a.jpg --ref b.jpg] [-t <模板>] [--template-name <模板名>] [-n 1-4]
              [--aspect 3:4] [-o ./out] [--dry-run] [--yes]
              [--reference-mode url|inline] 默认 url；inline 直接传完整原图字节，省去上传后再取图。
                                  inline 仅用于小图组，整次参数最多 10 MiB；不会压图或自动换模式。
@@ -1676,7 +1685,11 @@ async function runCommand(argv, io = {}) {
     const n = parseCount(args.n ?? "1", "-n", errors) ?? 1;
     const refs = args.ref.map((r) => resolve(r));
     const jobs = buildJobs(
-      [{ where: "参数", sku: "gen", refs, templates: args.template ? [args.template] : [], prompt: args.prompt, model: args.model, aspectRatio: args.aspect ?? "", n }],
+      [{
+        where: "参数", sku: "gen", refs, templates: args.template ? [args.template] : [],
+        templateName: args.templateName, prompt: args.prompt, model: args.model,
+        aspectRatio: args.aspect ?? "", n,
+      }],
       {},
       errors,
       statSync,

@@ -1598,3 +1598,32 @@ test("inline未知提交恢复用冻结字节和幂等键，不重新读取变�
   });
   assert.equal(submits, 1); assert.equal(state.jobs[0].status, "done"); assert.equal(state.jobs[0].idempotencyKey, "frozen-key"); assert.deepEqual(state.jobs[0].args, original);
 });
+
+test("gen 和 batch run 将可选模板名随原提示词提交", async () => {
+  for (const mode of ["gen", "batch"]) {
+    for (const name of [undefined, "  ", "  3C 主图 v2  ", "图".repeat(129)]) {
+      const dir = workspace();
+      const server = createServer();
+      const spec = name === undefined ? "sku,prompt\nA,白底主图\n" :
+        `sku,prompt,template_name\nA,白底主图,"${name}"\n`;
+      const argv = mode === "gen"
+        ? ["gen", "-p", "白底主图", ...(name === undefined ? [] : ["--template-name", name])]
+        : ["batch", "run", writeCsv(dir, spec)];
+      const { code, error } = await run(
+        [...argv, "-m", "gpt-image-2.5-2K", "-o", join(dir, "out"), "--yes"],
+        { dir, server },
+      );
+      const calls = server.toolCalls("generate_image");
+      if (name?.length > 128) {
+        assert.match(error?.message ?? "", /template_name.*128/);
+        assert.equal(calls.length, 0);
+      } else {
+        assert.equal(error, null, error?.message);
+        assert.equal(code, 0);
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0].args.prompt, "白底主图");
+        assert.equal(calls[0].args.options?.template_name, name?.trim() || undefined);
+      }
+    }
+  }
+});

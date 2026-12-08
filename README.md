@@ -68,6 +68,7 @@ quriov update
 | `refs` 参考图 | 分号隔开，路径相对这张表所在的文件夹 |
 | `templates` 模板 | 分号隔开；**每个模板 = 一个图位 = 一次提交**，编号用 `quriov models` 查 |
 | `prompt` 提示词 | 必填，商品描述（模板会接在它前面） |
+| `template_name` 模板名 | 可选，最多 128 字，保存到出图记录；单张用 `quriov gen --template-name` |
 | `model` 模型 | 可不填，改用命令里的 `-m` |
 | `aspect_ratio` 比例 | 如 `1:1`、`3:4`；不填用模板自己的比例 |
 | `n` 张数 | 每个图位几张（1–4，默认 1） |
