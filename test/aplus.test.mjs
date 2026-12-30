@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import test from "node:test";
 
-import { APLUS_BASE, MCP_ENDPOINT, detailText, serverReason } from "../lib/common.mjs";
+import { API_BASE, APLUS_BASE, detailText, serverReason } from "../lib/common.mjs";
 import { APLUS_DEFAULT_MODEL, collectRunInput, moduleRows, parsePointsText } from "../lib/aplus.mjs";
 import { QuriovClient } from "../lib/transport.mjs";
 import { HELP, main } from "../bin/quriov.mjs";
@@ -83,14 +83,23 @@ function createServer({ pollsUntilDone = 1, balance = "100", failModules = [], o
       return new Response(new Uint8Array([137, 80, 78, 71, 7]), { status: 200 });
     }
     assert.equal(headers.Authorization, `Bearer ${TEST_KEY}`, "API 请求必须带钥匙");
-    if (url === MCP_ENDPOINT) {
-      const request = JSON.parse(init.body);
-      if (request.method === "initialize") return json({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: "2025-06-18", capabilities: {} } });
-      assert.equal(request.method, "tools/call");
-      const { name, arguments: args } = request.params;
-      server.tools.push({ name, args });
-      assert.ok(mcpTools[name], `估价只该用到免费工具，不该调 ${name}`);
-      return json({ jsonrpc: "2.0", id: request.id, result: { structuredContent: mcpTools[name](args) } });
+    assert.ok(!url.includes("/mcp/v1"), `不再允许调用旧 /mcp/v1：${url}`);
+    if (url.startsWith(`${API_BASE}/`)) {
+      const apiPath = new URL(url).pathname.slice(new URL(API_BASE).pathname.length);
+      if (init.method === "GET" && apiPath === "/capabilities") {
+        server.tools.push({ name: "list_capabilities", args: {} });
+        return json(mcpTools.list_capabilities());
+      }
+      if (init.method === "POST" && apiPath === "/estimate") {
+        const args = JSON.parse(init.body);
+        server.tools.push({ name: "estimate_cost", args });
+        return json(mcpTools.estimate_cost(args));
+      }
+      if (init.method === "GET" && apiPath === "/account") {
+        server.tools.push({ name: "get_account", args: {} });
+        return json(mcpTools.get_account());
+      }
+      assert.fail(`估价只该用到免费接口，不该调 ${init.method} ${apiPath}`);
     }
     assert.ok(url.startsWith(`${APLUS_BASE}/`), `只连详情套图接口：${url}`);
     const u = new URL(url);
@@ -219,8 +228,8 @@ test("模块清单不用登录：它成功不算钥匙验证过，后面第一�
       seen.push([url, init.headers.Authorization]);
       if (url === `${APLUS_BASE}/templates`) return json({ modules: [] });
       if (init.headers.Authorization !== `Bearer ${TEST_KEY}`) return json({ detail: "钥匙无效" }, 401);
-      const request = JSON.parse(init.body);
-      return json({ jsonrpc: "2.0", id: request.id, result: request.method === "initialize" ? {} : { structuredContent: { balance: "1" } } });
+      assert.equal(url, `${API_BASE}/account`);
+      return json({ balance: "1" });
     },
   });
   await client.aplusModules();

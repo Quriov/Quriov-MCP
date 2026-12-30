@@ -25,10 +25,10 @@ import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path
 import { pathToFileURL } from "node:url";
 
 import {
+  API_BASE,
   CliError,
   INSTALL_DOC_URL,
   KEYS_PAGE_URL,
-  MCP_ENDPOINT,
   ORIGIN,
   RETIRED_IMAGE_MODELS,
   UPLOAD_ENDPOINT,
@@ -46,10 +46,9 @@ import {
   IMAGE_EXTENSIONS,
   MAX_UPLOAD_BYTES,
   QuriovClient,
-  parseToolError,
+  buildGenerationBody,
 } from "../lib/transport.mjs";
 import {
-  CORE_TOOLS,
   checkKeyShape,
   clientTargets,
   installSkill,
@@ -71,16 +70,15 @@ import {
 } from "../lib/update.mjs";
 
 export {
+  API_BASE,
   safeName,
   CliError,
-  CORE_TOOLS,
-  MCP_ENDPOINT,
   ORIGIN,
   QuriovClient,
   UPLOAD_ENDPOINT,
   VERSION,
+  buildGenerationBody,
   describeError,
-  parseToolError,
   sumCredits,
 };
 
@@ -1127,10 +1125,10 @@ function readInlineReferences(refs) {
 }
 
 function checkInlineArguments(args) {
-  // Client policy: budget the COMPLETE UTF-8 JSON-RPC body, not just image bytes.
+  // Client policy: budget the COMPLETE UTF-8 REST JSON body, not just image bytes.
   // This conservative small-group budget is not a claim about server limits.
-  const rpc = { jsonrpc: "2.0", id: "9".repeat(32), method: "tools/call", params: { name: "generate_image", arguments: args } };
-  if (Buffer.byteLength(JSON.stringify(rpc)) > MAX_UPLOAD_BYTES) {
+  const body = buildGenerationBody(args);
+  if (Buffer.byteLength(JSON.stringify(body)) > MAX_UPLOAD_BYTES) {
     throw new CliError("media_too_large", "内联整组参数太大；请核对后另建URL模式计划，未提交待办任务，不会自动换模式。", { exitCode: 2 });
   }
 }
@@ -1495,7 +1493,9 @@ async function runCommand(argv, io = {}) {
         if (!t.installed) print(`  ${t.name}：本机没发现，跳过`);
         else {
           const r = writeClientConfig(t, key ?? "dry-run-placeholder-key", { dryRun: true });
-          print(r.status === "skipped" ? `  ${t.name}：会跳过（${r.reason}）→ ${t.config}` : `  ${t.name}：写入 MCP「quriov」→ ${t.config}`);
+          if (r.status === "skipped") print(`  ${t.name}：会跳过（${r.reason}）→ ${t.config}`);
+          else if (r.status === "planned") print(`  ${t.name}：清理旧版 /mcp/v1 配置「quriov」→ ${t.config}`);
+          else print(`  ${t.name}：配置无需改动（纯 REST 模式）`);
         }
       }
       for (const d of skillDirsFor(active)) print(`  技能（${d.clients.join("、")}）→ ${installSkill(d.dir, { dryRun: true }).file}`);
@@ -1513,7 +1513,8 @@ async function runCommand(argv, io = {}) {
         continue;
       }
       const r = writeClientConfig(t, key);
-      if (r.status === "written") print(`${t.name}：已写入 MCP「quriov」→ ${t.config}`);
+      if (r.status === "removed") print(`${t.name}：已清理旧版 /mcp/v1 配置「quriov」→ ${t.config}`);
+      else if (r.status === "clean") print(`${t.name}：配置无需改动（纯 REST 模式）`);
       else {
         print(`${t.name}：没改（${r.reason}）→ ${t.config}`);
         problems.push(t.name);
@@ -1534,7 +1535,7 @@ async function runCommand(argv, io = {}) {
       print("有没通过的项，按上面的提示处理后重跑 quriov setup。");
       return 1;
     }
-    print("全部通过。请新开一个会话（新会话才会加载 Quriov 的 MCP 和技能）。");
+    print("全部通过。请新开一个会话（新会话才会加载 Quriov 技能）。");
     return 0;
   }
 
