@@ -6,10 +6,11 @@ import { join } from "node:path";
 import test from "node:test";
 
 import {
+  API_BASE,
   CliError,
   HELP,
   KEY_ENV_NAMES,
-  MCP_ENDPOINT,
+  ORIGIN,
   QuriovClient,
   UPLOAD_ENDPOINT,
   VERSION,
@@ -29,19 +30,19 @@ import {
 } from "../bin/quriov.mjs";
 
 const TEST_KEY = "unit-test-cli-key-never-print";
+const LEGACY_MCP_ENDPOINT = `${ORIGIN}/mcp/v1`;
 
 // ---------------------------------------------------------------------------
-// 假服务端：MCP JSON-RPC（命令行用到的那几个工具 + tools/list）+ 参考图上传 + 结果图下载。
-// 不连任何真实地址，也不花钱。
+// 假服务端：纯 REST（/api/v1/mcp/*）+ 参考图上传 + 结果图下载。
+// 不连任何真实地址，也不花钱，并断言零 /mcp/v1 请求。
 // ---------------------------------------------------------------------------
 
 function jsonResponse(payload, status = 200) {
   return new Response(JSON.stringify(payload), { status, headers: { "content-type": "application/json" } });
 }
 
-function toolError(code, extra = {}) {
-  const body = { code, message: "public message", retryable: false, ...extra };
-  return { isError: true, content: [{ type: "text", text: `Error executing tool x: ${JSON.stringify(body)}` }] };
+function restError(code, status = 400, extra = {}) {
+  return { __restError: true, status, body: { error_code: code, ...extra } };
 }
 
 function createServer({ pollsUntilDone = 1, onTool = null, onHttp = null, latestVersion = null } = {}) {
@@ -187,26 +188,52 @@ function createServer({ pollsUntilDone = 1, onTool = null, onHttp = null, latest
       }
       return jsonResponse({ items, missing: ids.filter((id) => !items.some((item) => item.job_id === id)) });
     }
-    assert.equal(url, MCP_ENDPOINT);
-    const request = JSON.parse(init.body);
-    if (request.method === "initialize") {
-      server.calls.push({ kind: "initialize" });
-      return jsonResponse({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: "2025-06-18", capabilities: {} } });
+    assert.ok(!url.includes("/mcp/v1"), `不再允许调用旧 /mcp/v1：${url}`);
+    assert.ok(url.startsWith(`${API_BASE}/`), `只连 /api/v1/mcp/*：${url}`);
+    const apiPath = new URL(url).pathname.slice(new URL(API_BASE).pathname.length);
+    const method = init.method ?? "GET";
+    const dispatch = async (name, args = {}) => {
+      server.calls.push({ kind: "tool", name, args, method, path: apiPath });
+      const custom = onTool ? await onTool(name, args, server) : undefined;
+      if (custom !== undefined) {
+        if (custom?.__restError) return jsonResponse(custom.body, custom.status);
+        return jsonResponse(custom?.structuredContent ?? custom);
+      }
+      return jsonResponse(tools[name](args));
+    };
+    if (method === "GET" && apiPath === "/capabilities") return dispatch("list_capabilities");
+    if (method === "GET" && apiPath === "/account") return dispatch("get_account");
+    if (method === "POST" && apiPath === "/estimate") return dispatch("estimate_cost", JSON.parse(init.body));
+    if (method === "POST" && apiPath === "/generations") {
+      const req = JSON.parse(init.body);
+      assert.equal(req.target, "image", "POST /api/v1/mcp/generations 必须带 target=image");
+      assert.equal(typeof req.idempotency_key, "string");
+      assert.equal(typeof req.payload, "object");
+      const flatArgs = {
+        model: req.payload.model,
+        prompt: req.payload.prompt,
+        input_media: req.payload.input_media,
+        options: req.payload.options,
+        idempotency_key: req.idempotency_key,
+      };
+      return dispatch("generate_image", flatArgs);
     }
-    if (request.method === "tools/list") {
-      server.calls.push({ kind: "tools/list" });
-      // 故意比核心工具多几个：自检只看核心工具在不在，不比总数。
-      const names = [...Object.keys(tools), "generate_video", "check_generation", "cancel_generation", "future_batch_tool"];
-      return jsonResponse({ jsonrpc: "2.0", id: request.id, result: { tools: names.map((name) => ({ name })) } });
+    if (method === "GET" && apiPath === "/generations") return dispatch("list_generations");
+    let m;
+    if (method === "POST" && (m = /^\/generations\/([^/]+)\/cancel$/.exec(apiPath))) {
+      server.calls.push({ kind: "cancel_generation", id: decodeURIComponent(m[1]), method, path: apiPath });
+      return jsonResponse({ generation_id: decodeURIComponent(m[1]), status: "cancelled", code: "cancelled", message: "已取消", retryable: false });
     }
-    assert.equal(request.method, "tools/call");
-    const { name, arguments: args } = request.params;
-    server.calls.push({ kind: "tool", name, args });
-    let result;
-    const custom = onTool ? await onTool(name, args, server) : undefined;
-    if (custom !== undefined) result = custom;
-    else result = { structuredContent: tools[name](args), isError: false };
-    return jsonResponse({ jsonrpc: "2.0", id: request.id, result });
+    if (method === "GET" && apiPath === "/plugins") {
+      server.calls.push({ kind: "list_plugins", method, path: apiPath });
+      return jsonResponse({ plugins: [{ name: "demo", description: "示例插件" }] });
+    }
+    if (method === "POST" && (m = /^\/plugins\/([^/]+)\/run$/.exec(apiPath))) {
+      const body = JSON.parse(init.body);
+      server.calls.push({ kind: "run_plugin", name: decodeURIComponent(m[1]), body, method, path: apiPath });
+      return jsonResponse({ status: "succeeded", output: { ok: true } });
+    }
+    assert.fail(`未处理的 REST 路径：${method} ${apiPath}`);
   };
   server.tools = tools;
   return server;
@@ -948,9 +975,8 @@ test("503：按 Retry-After 等了再试；别的 5xx 不重试，报请求编�
   const dir = workspace();
   let failures = 1;
   const server = createServer({
-    onHttp: (url, init) => {
-      const body = typeof init.body === "string" ? JSON.parse(init.body) : null;
-      if (body?.params?.name === "get_account" && failures > 0) {
+    onHttp: (url) => {
+      if (url === `${API_BASE}/account` && failures > 0) {
         failures -= 1;
         return new Response("{}", { status: 503, headers: { "retry-after": "7" } });
       }
@@ -1037,7 +1063,7 @@ test("服务端拒绝某一个任务：只这一个失败，原因翻成中文�
   const server = createServer({
     onTool: (name, args) =>
       name === "generate_image" && args.options?.template_id === "scene" && args.prompt === "蓝色水杯"
-        ? toolError("too_many_media")
+        ? restError("too_many_media")
         : undefined,
   });
   const out = join(dir, "out");
@@ -1136,49 +1162,48 @@ test("setup：三个客户端都写好、保留别的配置、装技能、自检
       "",
     ].join("\n"),
   );
-  // Cursor：目录在、配置文件还没有
+  // Cursor：目录在，带一份旧 /mcp/v1 配置
   mkdirSync(join(home, ".cursor"));
+  writeFileSync(
+    join(home, ".cursor", "mcp.json"),
+    JSON.stringify({ mcpServers: { quriov: { url: LEGACY_MCP_ENDPOINT, headers: { Authorization: "Bearer old-key" } } } }),
+  );
   const server = createServer();
 
   const { code, stdout } = await runSetup(["setup", "--key-stdin"], { dir, server, home });
   assert.equal(code, 0, stdout);
   assert.ok(!stdout.includes(TEST_KEY), "输出里不能有钥匙");
   assert.match(stdout, /全部通过/);
-  assert.match(stdout, /\[通过\] MCP 连得上、核心工具齐全/);
+  assert.match(stdout, /\[通过\] REST 接口连得上、模型清单可用/);
 
   const claude = JSON.parse(readFileSync(join(home, ".claude.json"), "utf8"));
   assert.equal(claude.numStartups, 3);
   assert.deepEqual(claude.mcpServers.other, { type: "stdio", command: "x" });
-  assert.deepEqual(claude.mcpServers.quriov, {
-    type: "http",
-    url: MCP_ENDPOINT,
-    headers: { Authorization: `Bearer ${TEST_KEY}` },
-  });
+  assert.equal(claude.mcpServers.quriov, undefined, "纯 REST 不再写入远端 /mcp/v1");
 
   const codex = readFileSync(join(home, ".codex", "config.toml"), "utf8");
   assert.match(codex, /^model = "gpt-5"$/m);
   assert.match(codex, /\[mcp_servers\.other\]\ncommand = "npx"/);
   assert.match(codex, /\[projects\."\/tmp\/x"\]\ntrust_level = "trusted"/);
-  assert.doesNotMatch(codex, /bearer_token_env_var|env_http_headers/, "旧版 quriov 整段（含子表）被替换");
-  assert.equal(codex.match(/\[mcp_servers\.quriov\]/g).length, 1);
-  assert.ok(codex.includes(`http_headers = { Authorization = "Bearer ${TEST_KEY}" }`));
+  assert.doesNotMatch(codex, /mcp_servers\.quriov|bearer_token_env_var|env_http_headers/, "旧版 /mcp/v1 quriov 整段（含子表）被清理");
 
   const cursor = JSON.parse(readFileSync(join(home, ".cursor", "mcp.json"), "utf8"));
-  assert.deepEqual(cursor.mcpServers.quriov, { url: MCP_ENDPOINT, headers: { Authorization: `Bearer ${TEST_KEY}` } });
+  assert.equal(cursor.mcpServers.quriov, undefined, "Cursor 旧版 /mcp/v1 配置被清理");
 
   for (const skills of [join(home, ".claude", "skills"), join(home, ".agents", "skills")]) {
     const text = readFileSync(join(skills, "quriov", "SKILL.md"), "utf8");
     assert.match(text, /^---\r?\nname: quriov$/m);
   }
   if (process.platform !== "win32") {
-    for (const file of [join(home, ".claude.json"), join(home, ".codex", "config.toml"), join(dir, "config", "quriov", "credentials.json")]) {
-      assert.equal(statSync(file).mode & 0o777, 0o600, `${file} 里有钥匙，要仅本人可读写`);
+    for (const file of [join(home, ".codex", "config.toml"), join(dir, "config", "quriov", "credentials.json")]) {
+      assert.equal(statSync(file).mode & 0o777, 0o600, `${file} 权限仅本人可读写`);
     }
   }
 
-  // 再跑一次：幂等，不会写出第二份
-  await runSetup(["setup", "--key-stdin"], { dir, server, home });
-  assert.equal(readFileSync(join(home, ".codex", "config.toml"), "utf8").match(/\[mcp_servers\.quriov\]/g).length, 1);
+  // 再跑一次：幂等，配置保持干净
+  const second = await runSetup(["setup", "--key-stdin"], { dir, server, home });
+  assert.equal(second.code, 0, second.stdout);
+  assert.doesNotMatch(readFileSync(join(home, ".codex", "config.toml"), "utf8"), /mcp_servers\.quriov/);
 
   // doctor：只读，四项全过，外加一项版本
   const doctor = await runSetup(["doctor"], { dir, server, home });
@@ -1227,7 +1252,7 @@ test("setup --dry-run：不联网、不写任何文件，只列出会改哪些",
   const server = createServer({ onHttp: () => assert.fail("不应该联网") });
   const { code, stdout } = await runSetup(["setup", "--dry-run"], { dir, server, home, stdinText: "" });
   assert.equal(code, 0);
-  assert.match(stdout, /Claude Code：写入 MCP「quriov」/);
+  assert.match(stdout, /Claude Code：配置无需改动（纯 REST 模式）/);
   assert.match(stdout, /Codex：本机没发现，跳过/);
   assert.ok(!existsSync(join(home, ".claude.json")));
   assert.ok(!existsSync(join(home, ".claude", "skills", "quriov")));
@@ -1239,7 +1264,7 @@ test("setup：没输入新钥匙时沿用已保存的（升级重跑用）；--c
   const home = fakeHome(dir);
   const server = createServer();
   await runSetup(["setup", "--key-stdin", "--client", "cursor"], { dir, server, home });
-  assert.ok(existsSync(join(home, ".cursor", "mcp.json")), "指名的客户端没检测到也照配");
+  assert.ok(!existsSync(join(home, ".cursor", "mcp.json")), "纯 REST 不再新建 /mcp/v1 配置");
   assert.ok(!existsSync(join(home, ".claude.json")));
   const again = await runSetup(["setup", "--key-stdin", "--client", "cursor"], { dir, server, home, stdinText: "" });
   assert.equal(again.code, 0, again.stdout);
@@ -1261,21 +1286,27 @@ test("setup：技能目录是软链到同一处时只装一份（比如 ~/.agent
   assert.match(stdout, /技能（Claude Code、Codex）/);
 });
 
-test("doctor：服务端少了核心工具才算没过；多了新工具照样通过", async () => {
+test("doctor：服务端没有可用模型或残留旧 /mcp/v1 配置时自检不通过", async () => {
   const dir = workspace();
   const home = fakeHome(dir);
   const server = createServer({
-    onHttp: (url, init) => {
-      const body = typeof init.body === "string" ? JSON.parse(init.body) : null;
-      if (body?.method === "tools/list") {
-        return jsonResponse({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "get_account" }, { name: "list_capabilities" }] } });
+    onHttp: (url) => {
+      if (url === `${API_BASE}/capabilities`) {
+        return jsonResponse({ revision: "r1", models: [{ id: "m1", available: false }], templates: [] });
       }
       return undefined;
     },
   });
   const { code, stdout } = await runSetup(["doctor"], { dir, server, home, extraEnv: { QURIOV_API_KEY: TEST_KEY } });
   assert.equal(code, 1);
-  assert.match(stdout, /缺少：estimate_cost、generate_image/);
+  assert.match(stdout, /服务端未返回可用模型/);
+
+  // 残留旧 /mcp/v1 配置时 doctor 也会报错提示清理
+  mkdirSync(join(home, ".cursor"), { recursive: true });
+  writeFileSync(join(home, ".cursor", "mcp.json"), JSON.stringify({ mcpServers: { quriov: { url: LEGACY_MCP_ENDPOINT } } }));
+  const stale = await runSetup(["doctor"], { dir, server: createServer(), home, extraEnv: { QURIOV_API_KEY: TEST_KEY } });
+  assert.equal(stale.code, 1);
+  assert.match(stale.stdout, /仍配置着已下线的 \/mcp\/v1/);
 });
 
 test("doctor：有新版时版本一项标「提示」、叫你运行 quriov update，自检照样算通过", async () => {
@@ -1494,22 +1525,21 @@ test("doctor：任何失败都给中文原因，不甩出看不懂的异常", as
   assert.equal(bad.error, null, String(bad.error?.message));
   assert.equal(bad.code, 1);
   assert.match(bad.stdout, /\[没过\] 钥匙可用：钥匙没通过验证（HTTP 401）（正在用环境变量 QURIOV_API_KEY 的钥匙）/);
-  assert.match(bad.stdout, /\[没过\] MCP 连得上、核心工具齐全：钥匙没通过，没法检查/);
+  assert.match(bad.stdout, /\[没过\] REST 接口连得上、模型清单可用：钥匙没通过，没法检查/);
   // 意外异常（不是命令行自己的报错）：翻成一句中文，不冒英文堆栈
   const weird = await runWith(["doctor"], {
     dir,
     envVars: { QURIOV_API_KEY: TEST_KEY },
     fetchImpl: async (url, init) => {
-      const body = typeof init.body === "string" ? JSON.parse(init.body) : null;
-      if (body?.method === "tools/list") {
-        return { ok: true, status: 200, headers: new Headers(), text: async () => { throw new TypeError("boom"); } };
+      if (url === `${API_BASE}/capabilities`) {
+        return { ok: true, status: 200, headers: null, text: async () => "" };
       }
       return server.fetch(url, init);
     },
   });
   assert.equal(weird.error, null, String(weird.error?.message));
   assert.equal(weird.code, 1);
-  assert.match(weird.stdout, /\[没过\] MCP 连得上、核心工具齐全：命令行内部出错（TypeError）/);
+  assert.match(weird.stdout, /\[没过\] REST 接口连得上、模型清单可用：命令行内部出错（TypeError）/);
   assert.doesNotMatch(weird.stdout, /boom|DoctorError/);
 });
 
@@ -1626,4 +1656,60 @@ test("gen 和 batch run 将可选模板名随原提示词提交", async () => {
       }
     }
   }
+});
+
+test("纯 REST 传输层：全部基础接口直连 /api/v1/mcp/*，零 /mcp/v1 请求", async () => {
+  const seen = [];
+  const server = createServer();
+  const client = new QuriovClient({
+    key: TEST_KEY,
+    sleep: async () => {},
+    fetchImpl: async (url, init = {}) => {
+      seen.push({ method: init.method ?? "GET", url, body: typeof init.body === "string" ? JSON.parse(init.body) : null });
+      return server.fetch(url, init);
+    },
+  });
+
+  const caps = await client.capabilities();
+  assert.ok(Array.isArray(caps.models) && caps.models.length > 0);
+  const acc = await client.account();
+  assert.equal(acc.balance, "100");
+  const est = await client.estimate({ modelId: "gpt-image-2.5-2K", pricingUnit: "call", units: 2 });
+  assert.equal(est.credits, "0.10");
+  const gen = await client.generateImage({
+    model: "gpt-image-2.5-2K",
+    prompt: "白底主图",
+    input_media: [],
+    options: { aspect_ratio: "1:1" },
+    idempotency_key: "rest-test-key-1",
+  });
+  assert.equal(gen.request_id, "req-1");
+  const gens = await client.listGenerations();
+  assert.equal(gens.items.length, 1);
+  const cancelled = await client.cancelGeneration("req-1");
+  assert.equal(cancelled.status, "cancelled");
+  const plugins = await client.listPlugins();
+  assert.equal(plugins.plugins[0].name, "demo");
+  const ran = await client.runPlugin("demo", { inputs: { x: 1 }, confirm: true });
+  assert.equal(ran.status, "succeeded");
+
+  assert.ok(seen.every((r) => !r.url.includes("/mcp/v1")), "绝不向 /mcp/v1 发任何请求");
+  assert.deepEqual(
+    seen.map((r) => `${r.method} ${r.url}`),
+    [
+      `GET ${API_BASE}/capabilities`,
+      `GET ${API_BASE}/account`,
+      `POST ${API_BASE}/estimate`,
+      `POST ${API_BASE}/generations`,
+      `GET ${API_BASE}/generations`,
+      `POST ${API_BASE}/generations/req-1/cancel`,
+      `GET ${API_BASE}/plugins`,
+      `POST ${API_BASE}/plugins/demo/run`,
+    ],
+  );
+  assert.deepEqual(seen[3].body, {
+    target: "image",
+    payload: { model: "gpt-image-2.5-2K", prompt: "白底主图", input_media: [], options: { aspect_ratio: "1:1" } },
+    idempotency_key: "rest-test-key-1",
+  });
 });

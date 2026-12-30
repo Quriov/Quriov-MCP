@@ -55,8 +55,8 @@ jobs:
           mkdir -p "$fake_home/.claude" "$fake_home/.codex"
           out="$(HOME="$fake_home" USERPROFILE="$fake_home" "$bin/quriov" setup --dry-run < /dev/null)"
           echo "$out"
-          echo "$out" | grep -q "Claude Code：写入 MCP「quriov」"
-          echo "$out" | grep -q "Codex：写入 MCP「quriov」"
+          echo "$out" | grep -q "Claude Code：配置无需改动（纯 REST 模式）"
+          echo "$out" | grep -q "Codex：配置无需改动（纯 REST 模式）"
           test ! -e "$fake_home/.claude.json" || { echo "--dry-run wrote a file"; exit 1; }
           if [ "$RUNNER_OS" = "Windows" ]; then echo "prefix=$(cygpath -w "$prefix")" >> "$GITHUB_ENV"; fi
           rm -f "$tarball"
